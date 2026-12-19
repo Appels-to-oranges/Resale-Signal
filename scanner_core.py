@@ -47,7 +47,7 @@ def check_single_alert(alert: dict, prefetched_listings=None) -> list[dict]:
         title_lower = post.title.lower()
         if not all(word in title_lower for word in query_words):
             continue
-        if is_new_post(post.post_id):
+        if is_new_post(alert["id"], post.post_id):
             save_post(post.post_id, post.title, post.price, post.url,
                       alert["id"], post.neighborhood)
             new_posts.append({
