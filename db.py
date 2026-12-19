@@ -1,7 +1,10 @@
+import logging
 import sqlite3
 import os
 import uuid
 from datetime import datetime, timedelta
+
+log = logging.getLogger(__name__)
 
 DB_PATH = os.getenv("DATABASE_PATH",
                      os.path.join(os.path.dirname(os.path.abspath(__file__)), "scraper.db"))
@@ -15,6 +18,71 @@ def get_connection():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+def _backup_db() -> str:
+    """Copy the whole database next to itself and return the backup's path."""
+    path = f"{DB_PATH}.before-shared-listings.bak"
+    partial = f"{path}.partial"
+    if os.path.exists(partial):
+        os.remove(partial)
+    source = sqlite3.connect(DB_PATH)
+    target = sqlite3.connect(partial)
+    try:
+        source.backup(target)  # unlike a file copy, includes changes still in the WAL
+    finally:
+        target.close()
+        source.close()
+    os.replace(partial, path)
+    return path
+
+
+def _migrate_seen_posts(conn):
+    """Re-key seen_posts from post_id alone to (alert_id, post_id).
+
+    The old key let a listing belong to only one alert, so when several alerts
+    matched it only the first one was told. Existing rows keep their first_seen.
+    The database is backed up first, and nothing is changed if that fails.
+    """
+    def needs_migration():
+        cols = conn.execute("PRAGMA table_info(seen_posts)").fetchall()
+        return {c["name"] for c in cols if c["pk"]} == {"post_id"}
+
+    if not needs_migration():
+        return
+
+    # Take the write lock, then check again in case another process just migrated.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if needs_migration():
+            log.info("Re-keying seen_posts. Backup saved to %s", _backup_db())
+            conn.execute("""
+                CREATE TABLE seen_posts_new (
+                    post_id     TEXT NOT NULL,
+                    title       TEXT,
+                    price       TEXT,
+                    url         TEXT,
+                    neighborhood TEXT DEFAULT '',
+                    alert_id    INTEGER NOT NULL,
+                    first_seen  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (alert_id, post_id),
+                    FOREIGN KEY (alert_id) REFERENCES alerts(id) ON DELETE CASCADE
+                )
+            """)
+            # Rows whose alert no longer exists are unreachable, so they are not copied.
+            conn.execute("""
+                INSERT INTO seen_posts_new
+                    (post_id, title, price, url, neighborhood, alert_id, first_seen)
+                SELECT post_id, title, price, url, neighborhood, alert_id, first_seen
+                FROM seen_posts
+                WHERE post_id IS NOT NULL AND alert_id IN (SELECT id FROM alerts)
+            """)
+            conn.execute("DROP TABLE seen_posts")
+            conn.execute("ALTER TABLE seen_posts_new RENAME TO seen_posts")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def init_db():
@@ -46,13 +114,14 @@ def init_db():
         );
 
         CREATE TABLE IF NOT EXISTS seen_posts (
-            post_id     TEXT PRIMARY KEY,
+            post_id     TEXT NOT NULL,
             title       TEXT,
             price       TEXT,
             url         TEXT,
             neighborhood TEXT DEFAULT '',
-            alert_id    INTEGER,
+            alert_id    INTEGER NOT NULL,
             first_seen  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (alert_id, post_id),
             FOREIGN KEY (alert_id) REFERENCES alerts(id) ON DELETE CASCADE
         );
 
@@ -73,6 +142,8 @@ def init_db():
         INSERT OR IGNORE INTO settings (key, value) VALUES ('poll_interval_minutes', '10');
     """)
     conn.commit()
+
+    _migrate_seen_posts(conn)
 
     # Migration: add unsubscribe_token column if missing (for existing DBs)
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()]
@@ -265,9 +336,13 @@ def toggle_alert(alert_id: int, user_id: int):
 
 # --------------- Seen Posts ---------------
 
-def is_new_post(post_id: str) -> bool:
+def is_new_post(alert_id: int, post_id: str) -> bool:
+    """True if this alert has not seen the post. Other alerts don't count."""
     conn = get_connection()
-    row = conn.execute("SELECT 1 FROM seen_posts WHERE post_id = ?", (post_id,)).fetchone()
+    row = conn.execute(
+        "SELECT 1 FROM seen_posts WHERE alert_id = ? AND post_id = ?",
+        (alert_id, post_id),
+    ).fetchone()
     conn.close()
     return row is None
 
@@ -343,7 +418,10 @@ def set_setting(key: str, value: str):
 # --------------- Digest helpers ---------------
 
 def get_digest_results_for_user(user_id: int, since: str) -> dict[str, list[dict]]:
-    """Get new posts since a timestamp for a specific user, grouped by alert name."""
+    """Get new posts since a timestamp for a specific user, grouped by alert name.
+
+    A post matching several of the user's alerts is listed once, under the first.
+    """
     conn = get_connection()
     rows = conn.execute("""
         SELECT p.*, a.name as alert_name
@@ -355,7 +433,11 @@ def get_digest_results_for_user(user_id: int, since: str) -> dict[str, list[dict
     conn.close()
 
     results: dict[str, list[dict]] = {}
+    included = set()
     for p in [dict(r) for r in rows]:
+        if p["post_id"] in included:
+            continue
+        included.add(p["post_id"])
         name = p.get("alert_name") or "Unknown Alert"
         results.setdefault(name, []).append({
             "title": p["title"],
